@@ -1,0 +1,201 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request replaces the run in progress; main always finishes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unsigned-builds-and-tests:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      # Without this xcodebuild holds its output back when it writes to a pipe.
+      NSUnbufferedIO: "YES"
+      LOGS: build/ci-logs
+      PACKAGES: build/packages
+      # What the console shows of each xcodebuild run; the uploaded logs are complete.
+      PROGRESS: "error:|^Test (Suite|Case)|Executed [0-9]+ test|^\\*\\* |^(SwiftDriver|SwiftEmitModule|Ld|CompileAssetCatalog|Testing|Loading again:) "
+    defaults:
+      run:
+        # Fails a step when xcodebuild fails, although its output goes through a pipe.
+        shell: bash -eo pipefail {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain inventory
+        timeout-minutes: 5
+        run: |
+          mkdir -p "$LOGS"
+          sw_vers
+          xcodebuild -version
+          swift --version
+          python3 --version
+
+      - name: Python checks
+        timeout-minutes: 5
+        run: python3 -m unittest discover -v -s Tests -p 'test_*.py' 2>&1 | tee "$LOGS/python.log"
+
+      - name: Resolve pinned packages
+        timeout-minutes: 10
+        run: |
+          xcodebuild -resolvePackageDependencies -project Barker.xcodeproj -scheme Barker \
+            -clonedSourcePackagesDirPath "$PACKAGES" -onlyUsePackageVersionsFromResolvedFile \
+            2>&1 | tee "$LOGS/packages.log"
+
+      - name: Build app and tests (iOS simulator, Debug)
+        id: build
+        timeout-minutes: 30
+        run: |
+          xcodebuild build-for-testing -project Barker.xcodeproj -scheme Barker \
+            -destination 'generic/platform=iOS Simulator' ARCHS=arm64 \
+            -clonedSourcePackagesDirPath "$PACKAGES" -onlyUsePackageVersionsFromResolvedFile \
+            -derivedDataPath build/ci-tests CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$LOGS/build-for-testing.log" | { grep --line-buffered -E "$PROGRESS" || true; }
+
+      - name: Boot simulator
+        id: simulator
+        timeout-minutes: 15
+        run: |
+          # The iPhone with the newest iOS runtime this Xcode can use.
+          id="$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          phones = []
+          for runtime, devices in json.load(sys.stdin)["devices"].items():
+              version = re.search(r"\.iOS-(\d+)-(\d+)", runtime)
+              if version:
+                  phones += [(tuple(map(int, version.groups())), d["name"], d["udid"])
+                             for d in devices if d["name"].startswith("iPhone")]
+          if not phones:
+              sys.exit("no iPhone simulator available")
+          version, name, udid = max(phones)
+          print(f"{name}, iOS {version[0]}.{version[1]}", file=sys.stderr)
+          print(udid)
+          ')"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          xcrun simctl bootstatus "$id" -b 2>&1 | tee "$LOGS/simulator.log"
+
+      - name: App tests
+        timeout-minutes: 30
+        env:
+          SIMULATOR_ID: ${{ steps.simulator.outputs.id }}
+          TEST_RUNNER_BARKER_MOCK_JMAP: 127.0.0.1:8099
+        run: |
+          (cd MockServer && exec python3 -m mock_jmap_server) > "$LOGS/mock-server.log" 2>&1 &
+          mock=$!
+          trap 'kill "$mock" 2>/dev/null || true' EXIT
+          # Python looks up the host name first, which can take a while on a runner.
+          for _ in $(seq 60); do
+            if curl -sf --max-time 2 -o /dev/null -u demo@barker.app:demo \
+              "http://$TEST_RUNNER_BARKER_MOCK_JMAP/.well-known/jmap"; then ready=1; break; fi
+            kill -0 "$mock" 2>/dev/null || break
+            sleep 1
+          done
+          if [ -z "${ready:-}" ]; then
+            echo "::error::The mock JMAP server did not start"
+            cat "$LOGS/mock-server.log"
+            exit 1
+          fi
+          echo "Mock JMAP server is ready"
+          # The time allowance names a test that hangs instead of stalling the whole step.
+          xcodebuild test-without-building -project Barker.xcodeproj -scheme Barker \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -clonedSourcePackagesDirPath "$PACKAGES" -onlyUsePackageVersionsFromResolvedFile \
+            -derivedDataPath build/ci-tests -resultBundlePath build/ci-logs/tests.xcresult \
+            -collect-test-diagnostics never \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 300 CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$LOGS/tests.log" | { grep --line-buffered -E "$PROGRESS" || true; }
+
+      # The builds below don't depend on the tests, so one run reports everything.
+      - name: Mac Catalyst build (Debug)
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
+        timeout-minutes: 30
+        run: |
+          xcodebuild build -project Barker.xcodeproj -scheme Barker \
+            -destination 'generic/platform=macOS,variant=Mac Catalyst' \
+            -clonedSourcePackagesDirPath "$PACKAGES" -onlyUsePackageVersionsFromResolvedFile \
+            -derivedDataPath build/ci-catalyst CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$LOGS/catalyst.log" | { grep --line-buffered -E "$PROGRESS" || true; }
+
+      - name: iOS build (Release)
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
+        timeout-minutes: 30
+        run: |
+          xcodebuild build -project Barker.xcodeproj -scheme Barker -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -clonedSourcePackagesDirPath "$PACKAGES" -onlyUsePackageVersionsFromResolvedFile \
+            -derivedDataPath build/ci-release CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$LOGS/release.log" | { grep --line-buffered -E "$PROGRESS" || true; }
+
+      - name: Mac Catalyst build (Release)
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
+        timeout-minutes: 30
+        run: |
+          xcodebuild build -project Barker.xcodeproj -scheme Barker -configuration Release \
+            -destination 'generic/platform=macOS,variant=Mac Catalyst' \
+            -clonedSourcePackagesDirPath "$PACKAGES" -onlyUsePackageVersionsFromResolvedFile \
+            -derivedDataPath build/ci-release CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$LOGS/release-catalyst.log" | { grep --line-buffered -E "$PROGRESS" || true; }
+
+      # Only when everything above passed. Packed here because the upload would drop the
+      # symbolic links and executable bits a Mac app needs.
+      - name: Package unsigned builds
+        timeout-minutes: 10
+        run: |
+          products=build/ci-release/Build/Products
+          ios=build/downloads/Barker-iOS-unsigned
+          mac=build/downloads/Barker-macOS-unsigned
+          mkdir -p "$ios" "$mac" build/ipa/Payload
+          ditto "$products/Release-iphoneos/Barker.app" build/ipa/Payload/Barker.app
+          ditto -c -k --keepParent build/ipa/Payload "$ios/Barker-unsigned.ipa"
+          ditto "$products/Release-maccatalyst/Barker.app" "$mac/Barker.app"
+          for folder in "$ios" "$mac"; do
+            cp LICENSE THIRD_PARTY_NOTICES.md "$folder/"
+            ditto -c -k --keepParent "$folder" "$folder.zip"
+          done
+          for zip in "$ios/Barker-unsigned.ipa" "$ios.zip" "$mac.zip"; do unzip -tq "$zip"; done
+          lipo -archs build/ipa/Payload/Barker.app/Barker
+          lipo -archs "$mac/Barker.app/Contents/MacOS/Barker"
+          ls -lh build/downloads/*.zip
+
+      - name: Upload iOS build
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/downloads/Barker-iOS-unsigned.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload Mac build
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/downloads/Barker-macOS-unsigned.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
+
+      # Also after a failure, a timeout or a cancelled run.
+      - name: Upload logs
+        if: always()
+        timeout-minutes: 10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-logs
+          path: build/ci-logs/
+          if-no-files-found: ignore
+          retention-days: 14

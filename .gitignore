@@ -1,0 +1,52 @@
+# Xcode build output / derived data
+build/
+DerivedData/
+*.ipa
+*.dSYM
+*.dSYM.zip
+
+# Per-user Xcode state (breakpoints, window layout, schemes) - not project data
+xcuserdata/
+*.xcuserstate
+*.xccheckout
+*.moved-aside
+*.hmap
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Python (MockServer)
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+
+# Windows
+Thumbs.db
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# Linux
+*~
+.directory
+.Trash-*
+.nfs*
+
+# Local Xcode build settings and signing overrides
+*.xcconfig
+!Config/Barker.xcconfig
